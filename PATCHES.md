@@ -2,12 +2,13 @@
 
 This fork is consumed by the Orbital-Command platform
 (`C:\Users\d150111\Documents\Git\Orbital-Command`), imported in `server.ps1`
-via `Import-Module ..\Pode\src\Pode.psd1 -Force`. Ten patches live here:
+via `Import-Module ..\Pode\src\Pode.psd1 -Force`. Eleven patches live here:
 four concurrency races in the task/schedule-pool plumbing, one Int32
 truncation in the IIS auth handler, a real-cancel rework of the task
 teardown path (stop before dispose), HTTP listener thread-pool starvation,
-a 2.14 custom-log-type regression, and the forced garbage collections after
-every timer tick (9) and after every task and schedule run (10).
+a 2.14 custom-log-type regression, the forced garbage collections after
+every timer tick (9) and after every task and schedule run (10), and a
+first-request race in the IIS auth handler's `Add-Type` (11).
 Supply-Depot also consumes this fork.
 Everything else is unchanged upstream, apart from the build-script default
 under "Build and CI".
@@ -48,7 +49,7 @@ diagnosis.
 - `git log v2.14.2..HEAD` shows our delta as discrete commits. The 2.13.4
   state is kept at tag `oc-patches-2.13.4` (`3db2e6ab`).
 
-## The ten patches
+## The eleven patches
 
 ### 1. `src/Private/Tasks.ps1` — `Start-PodeTaskHousekeeper`
 
@@ -664,6 +665,125 @@ On the next upstream upgrade, check that:
 - `Close-PodeRunspace` is the only caller of `Invoke-PodeGC` left under
   `src/`. The public `Invoke-PodeGC` itself is unchanged, for apps that call
   it.
+
+### 11. `src/Public/Authentication.ps1` / `src/Private/Authentication.ps1` — IIS auth compiles its `CloseHandle` type once
+
+Upstream's IIS method (`Get-PodeAuthWindowsADIISMethod`, patch 5's function)
+starts every request by compiling a `CloseHandle` P/Invoke for the token
+handle:
+
+```powershell
+$win32Handler = Add-Type -Name Win32CloseHandle -PassThru -MemberDefinition @'
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr handle);
+'@
+```
+
+Under IIS with Windows authentication, concurrent first requests after an
+app-pool start can fail on that line with "Cannot add type. Compilation errors
+occurred."
+
+Why, on PowerShell 7 (`AddTypeCommand` as of 7.6.3):
+
+- Each call parses the source and looks its hash up in a process-wide assembly
+  cache. A hit returns the cached type; nothing is compiled.
+- A miss compiles. First a duplicate check against a separate process-wide
+  cache of type names, then emit and load, then the type names are cached,
+  then the assembly.
+- A request that missed the assembly cache before another request's compile
+  was cached, and reaches its duplicate check after that compile cached its
+  type names, finds `Win32CloseHandle` taken. It writes `TYPE_ALREADY_EXISTS`
+  and throws "Compilation errors occurred".
+- Requests that pass the duplicate check before any compile is cached each
+  compile and load their own assembly holding the same type, without an error.
+- Once one compile is cached, every later call is a hit. The window is the
+  first compile in each process: every start and recycle of the app pool, when
+  two requests reach it together.
+
+What the failure does to the request: the `Add-Type` is outside the method's
+`try`, so the error goes to `Test-PodeAuthValidation`'s `catch`, which logs it
+and fails the request with 500. The request is not let through. The token handle
+IIS passed for it is never closed: the `finally` that closes it belongs to the
+`try` the request never entered.
+
+Windows PowerShell 5.1 compiles once for concurrent first calls: sixteen
+runspaces calling the same `Add-Type` at once in a fresh process loaded one
+assembly and none failed, in each of ten runs (five start patterns, from all
+at once to random starts within 200 ms).
+
+Patch:
+
+- `Get-PodeAuthCloseHandleType` (new, private) holds the unchanged `Add-Type`
+  call.
+- `Add-PodeAuthIIS` calls it on PowerShell 7 and passes the type to the method
+  as `CloseHandleType` in the method's options. It runs in the server script
+  block before any request, and again after `Restart-PodeServer` (a cache hit
+  then).
+- The method takes `$options.CloseHandleType`. When that is `$null` it calls
+  `Get-PodeAuthCloseHandleType` per request, which is upstream's behaviour: on
+  Windows PowerShell always; on PowerShell 7 only if the compile in
+  `Add-PodeAuthIIS` failed. That failure is dropped there, so the error is
+  logged per request as upstream does instead of stopping the server.
+- Everything after it is unchanged: the same type, the same `CloseHandle`
+  call in the `finally`.
+- The per-request work this saves is small: a cached `Add-Type` call took
+  about 0.04 ms on PowerShell 7 here (0.2 ms on Windows PowerShell). The patch
+  is about the race.
+
+Measured on the workstation (PowerShell 7.6, the fixture below, worker *i*
+starting *i* × 2 or 3 ms after the common signal, six runs each):
+
+- Unpatched head: 4 of 12 runs failed requests, 19 of 192 in all, each with
+  "Cannot add type. Compilation errors occurred."; every failed request's token
+  handle stayed open. Released at the same moment or 5 ms apart, no run failed
+  (six runs each): the requests then all compile, or all hit the cache.
+- Patched: 0 of 192 failed, every handle was closed, no request compiled.
+  Windows PowerShell with the patch (upstream's per-request call there): 0 of
+  96 failed at the same staggers.
+- With a different `Win32CloseHandle` compiled beforehand, so that every
+  `Add-Type` fails: unpatched and patched answer 500 with the same error on
+  PowerShell 7 and leave the token handle open; the compile in
+  `Add-PodeAuthIIS` failed, and the method took the per-request path. Windows
+  PowerShell answers the same with and without the patch.
+
+`tests/unit/IisAuthCloseHandle.Tests.ps1` runs
+`tests/unit/fixtures/IisAuthCloseHandle.ps1` in a throwaway process of the
+running edition. The fixture registers `Add-PodeAuthIIS -Sessionless -NoGroups
+-NoLocalCheck` against a minimal context, opens sixteen request runspaces as
+`New-PodeRunspaceState` builds them, and releases them together into the
+validator call `Test-PodeAuthValidation` makes for the method, each with its own
+process-token handle. In those runspaces a proxy for `Add-Type` counts the
+`Win32CloseHandle` compiles. It pins:
+
+- Both editions: every request authenticates, and its `CloseHandle` returns
+  `True`.
+- PowerShell 7: the registered type is the `kernel32.dll` `CloseHandle`, and the
+  requests compile 0 times. Control: with the registered type dropped, they
+  compile 16 times, so the proxy sees the method's call.
+- Windows PowerShell: no registered type, 16 compiles.
+
+The fixture needs Windows (token handles, `kernel32.dll`) and is skipped
+elsewhere. It starts one process per run, two on PowerShell 7: about 30 s
+there, 20 s under Windows PowerShell.
+
+Mutants: without the compile in `Add-PodeAuthIIS`, and with a method that
+ignores `CloseHandleType`, PowerShell 7 fails (16 compiles). Compiling in
+`Add-PodeAuthIIS` on both editions fails under Windows PowerShell; compiling
+there only under Windows PowerShell fails both. The race itself is too rare to
+pin: on the unpatched head the fixture failed in a third of the staggered runs
+and in none of the simultaneous ones.
+
+Measured with Pester 6.1.0, `Authentication.Tests.ps1` and the new file
+together: 23 passed and 1 skipped on PowerShell 7.6, 22 passed and 2 skipped on
+Windows PowerShell 5.1 (the skips are the other edition's cases).
+PSScriptAnalyzer with the repository settings is clean on both changed `src`
+files.
+
+Not reported upstream yet; v2.14.2 still compiles per request.
+
+On the next upstream upgrade, check that `Get-PodeAuthWindowsADIISMethod` still
+gets its handle closer from `Add-Type -Name Win32CloseHandle`, and run
+`IisAuthCloseHandle.Tests.ps1` under pwsh and `powershell.exe`.
 
 ## Build and CI
 

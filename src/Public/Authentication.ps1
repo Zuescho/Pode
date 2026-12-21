@@ -1753,6 +1753,22 @@ function Add-PodeAuthIIS {
         }
     }
 
+    # [Orbital-Command patch 11] On PowerShell 7, compile the method's CloseHandle type once, here,
+    # before any request runs. When the first requests each run Add-Type at the same moment, one can
+    # miss Add-Type's assembly cache and then find the type name another request has just added: it
+    # fails with "Cannot add type". If the compile fails here, the method compiles per request, as
+    # upstream does, and reports the error there. Windows PowerShell keeps the per-request call; it
+    # compiles once for concurrent first calls.
+    $schemeArgs.CloseHandleType = $null
+    if (Test-PodeIsPSCore) {
+        try {
+            $schemeArgs.CloseHandleType = Get-PodeAuthCloseHandleType -ErrorAction Stop
+        }
+        catch {
+            $schemeArgs.CloseHandleType = $null
+        }
+    }
+
     $scheme | Add-PodeAuth `
         -Name $Name `
         -ScriptBlock $method `
