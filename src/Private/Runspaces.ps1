@@ -72,6 +72,36 @@ function Add-PodeRunspace {
     )
 
     try {
+        # The server script can dispatch work before the main pools are built, including on restart.
+        if ($PodeContext.Server.LoadingServerScript) {
+            $pool = $PodeContext.RunspacePools[$Type].Pool
+            if (($null -eq $pool) -or $pool.IsDisposed -or ($pool.RunspacePoolStateInfo.State -in @('Closed', 'Closing', 'Broken'))) {
+                $threads = switch ($Type) {
+                    'Tasks' { $PodeContext.Threads.Tasks }
+                    'Schedules' { $PodeContext.Threads.Schedules }
+                    'Timers' { $PodeContext.Threads.Timers }
+                    'WebSockets' { $PodeContext.Threads.WebSockets + 1 }
+                    'Files' { $PodeContext.Threads.Files + 1 }
+                    'Web' { $PodeContext.Threads.General + 2 }
+                    'Signals' { $PodeContext.Threads.General + 2 }
+                    default { $PodeContext.Threads.General + 1 }
+                }
+
+                $pool = [runspacefactory]::CreateRunspacePool(1, [Math]::Max(1, [int]$threads), $PodeContext.RunspaceState, $Host)
+                try {
+                    $pool.Open()
+                }
+                catch {
+                    $pool.Dispose()
+                    throw
+                }
+
+                # Normal startup replaces these pools after importing modules and functions.
+                $PodeContext.Server.LazyRunspacePools += @($pool)
+                $PodeContext.RunspacePools[$Type] = @{ Pool = $pool; State = 'Waiting'; LastId = 0 }
+            }
+        }
+
         # Define the script block to open the runspace and set its state.
         $openRunspaceScript = {
             param([string]$Type, [string]$Name, [bool]$NoProfile)

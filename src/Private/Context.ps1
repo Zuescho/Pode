@@ -850,6 +850,14 @@ function Close-PodeRunspacePool {
         Close-PodeDisposable -Disposable $item.Pool
     }
 
+    # Release any startup pools that were replaced by New-PodeRunspacePool.
+    foreach ($pool in $PodeContext.Server.LazyRunspacePools) {
+        if (!$pool.IsDisposed) {
+            Close-PodeDisposable -Disposable $pool
+        }
+    }
+    $PodeContext.Server.LazyRunspacePools = @()
+
     Write-Verbose "RunspacePools closed [duration: $(([datetime]::Now - $start).TotalSeconds)s]"
 }
 

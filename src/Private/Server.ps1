@@ -68,7 +68,13 @@ function Start-PodeInternalServer {
         }
 
         $_script = Convert-PodeScopedVariables -ScriptBlock $_script -Exclude Session, Using
-        $null = Invoke-PodeScriptBlock -ScriptBlock $_script -NoNewClosure -Splat
+        $PodeContext.Server.LoadingServerScript = !$PodeContext.Server.IsServerless
+        try {
+            $null = Invoke-PodeScriptBlock -ScriptBlock $_script -NoNewClosure -Splat
+        }
+        finally {
+            $PodeContext.Server.LoadingServerScript = $false
+        }
 
         # setup temp drives for internal dirs
         Add-PodePSInbuiltDrive

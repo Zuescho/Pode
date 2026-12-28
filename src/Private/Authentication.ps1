@@ -1032,9 +1032,18 @@ function Get-PodeAuthWindowsADIISMethod {
             $win32Handler = Get-PodeAuthCloseHandleType
         }
 
+        $winAuthToken = [IntPtr]::Zero
         try {
-            # parse the auth token and get the user
-            $winAuthToken = [System.IntPtr][Int]"0x$($token)"
+            if ([string]::IsNullOrWhiteSpace($token)) {
+                return @{ Message = 'Empty WINAUTHTOKEN'; Code = 401 }
+            }
+
+            # IIS supplies a hexadecimal handle. Allow a 0x prefix and avoid narrowing to Int32.
+            $winAuthToken = [IntPtr]::new([Convert]::ToInt64($token.Trim(), 16))
+            if ($winAuthToken -eq [IntPtr]::Zero) {
+                return @{ Message = 'Invalid WINAUTHTOKEN'; Code = 401 }
+            }
+
             $winIdentity = [System.Security.Principal.WindowsIdentity]::new($winAuthToken, 'Windows')
 
             # get user and domain
@@ -1136,7 +1145,9 @@ function Get-PodeAuthWindowsADIISMethod {
             return @{ Message = 'Failed to retrieve user using Authentication Token' }
         }
         finally {
-            $win32Handler::CloseHandle($winAuthToken)
+            if ($winAuthToken -ne [IntPtr]::Zero) {
+                $win32Handler::CloseHandle($winAuthToken)
+            }
         }
 
         # is the user valid for any users/groups - if not, error!
