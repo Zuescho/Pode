@@ -1373,6 +1373,9 @@ One or more optional Users that will be authorised to access this Route, when us
 .PARAMETER RedirectToDefault
 If supplied, the user will be redirected to the default page if found instead of the page being rendered as the folder path.
 
+.PARAMETER FilePath
+An absolute path, or a path relative to the server root, to a file that returns a script block defining the static routes in this group.
+
 .EXAMPLE
 Add-PodeStaticRouteGroup -Path '/static' -Routes { Add-PodeStaticRoute -Path '/images' -Etc }
 
