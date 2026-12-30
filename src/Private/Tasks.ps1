@@ -178,7 +178,8 @@ function Close-PodeTaskInternal {
     #   a) PowerShell.Dispose() on a running pipeline performs a SYNCHRONOUS
     #      Stop() — a pipeline wedged inside a blocking native call (hung
     #      LDAP/WinRM) can therefore hang the housekeeper thread, and with it
-    #      every future timeout enforcement. BeginStop() never blocks; give
+    #      every future timeout enforcement. The stop is requested without
+    #      waiting for it (patch 12 says how); give
     #      the pipeline a short window to reach a stopped state and only then
     #      dispose. If it won't stop, abandon the object to the GC finalizer
     #      and log loudly — there is no way to abort a thread stuck in native
@@ -196,8 +197,8 @@ function Close-PodeTaskInternal {
 
     if ($null -ne $pipeline) {
         # 'Stopping' must be treated exactly like 'Running' (both in the
-        # entry check and the poll): a pipeline enters Stopping the instant
-        # BeginStop is requested — including by a CONCURRENT Close (the
+        # entry check and the poll): a pipeline enters Stopping as soon as
+        # a stop reaches it — including one from a CONCURRENT Close (the
         # cancel route racing the housekeeper's expiry close). Treating
         # Stopping as "already stopped" would dispose immediately, and
         # PowerShell.Dispose() on a not-yet-stopped pipeline performs a
@@ -211,7 +212,18 @@ function Close-PodeTaskInternal {
         try {
             if ($pipeline.InvocationStateInfo.State -in $liveStates) {
                 $stopped = $false
-                try { $null = $pipeline.BeginStop($null, $null) } catch { }
+                # [Orbital-Command patch 12] Stop() in a task with a thread of
+                # its own, never BeginStop(): that stops the pipeline on a bare
+                # thread, where an exception ends the whole process, and
+                # PowerShell 7.6 and 7.7 throw one there when a command of the
+                # pipeline ends in the same instant. A task keeps an exception
+                # to itself. The delegate is built by reflection: Windows
+                # PowerShell cannot cast the method to [Action].
+                try {
+                    $stop = [System.Delegate]::CreateDelegate([System.Action], $pipeline, 'Stop')
+                    $null = [System.Threading.Tasks.Task]::Factory.StartNew($stop, [System.Threading.Tasks.TaskCreationOptions]::LongRunning)
+                }
+                catch { }
                 $deadline = [datetime]::UtcNow.AddSeconds(3)
                 while ([datetime]::UtcNow -lt $deadline) {
                     if ($pipeline.InvocationStateInfo.State -notin $liveStates) {
@@ -234,7 +246,7 @@ function Close-PodeTaskInternal {
         }
         else {
             try {
-                [System.Exception]::new("Task process '$($Process.ID)' ($($Process.Task)) did not stop within 3s of BeginStop - pipeline abandoned to the GC finalizer; its task-pool slot stays busy until the blocking call returns.") | Write-PodeErrorLog
+                [System.Exception]::new("Task process '$($Process.ID)' ($($Process.Task)) did not stop within 3s of the stop request - pipeline abandoned to the GC finalizer; its task-pool slot stays busy until the blocking call returns.") | Write-PodeErrorLog
             } catch { }
         }
     }
