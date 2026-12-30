@@ -2,13 +2,14 @@
 
 This fork is consumed by the Orbital-Command platform
 (`C:\Users\d150111\Documents\Git\Orbital-Command`), imported in `server.ps1`
-via `Import-Module ..\Pode\src\Pode.psd1 -Force`. Eleven patches live here:
+via `Import-Module ..\Pode\src\Pode.psd1 -Force`. Twelve patches live here:
 four concurrency races in the task/schedule-pool plumbing, one Int32
 truncation in the IIS auth handler, a real-cancel rework of the task
 teardown path (stop before dispose), HTTP listener thread-pool starvation,
 a 2.14 custom-log-type regression, the forced garbage collections after
-every timer tick (9) and after every task and schedule run (10), and a
-first-request race in the IIS auth handler's `Add-Type` (11).
+every timer tick (9) and after every task and schedule run (10), a
+first-request race in the IIS auth handler's `Add-Type` (11), and the
+thread on which a running task is stopped (12).
 Supply-Depot also consumes this fork.
 Everything else is unchanged upstream, apart from the build-script default
 under "Build and CI".
@@ -49,7 +50,7 @@ diagnosis.
 - `git log v2.14.2..HEAD` shows our delta as discrete commits. The 2.13.4
   state is kept at tag `oc-patches-2.13.4` (`3db2e6ab`).
 
-## The eleven patches
+## The twelve patches
 
 ### 1. `src/Private/Tasks.ps1` — `Start-PodeTaskHousekeeper`
 
@@ -222,7 +223,8 @@ while RUNNING — which Orbital-Command now does routinely (manifest
    pipeline wedged inside a blocking native call (hung LDAP / WinRM — the
    exact things a runaway collector waits on) can never reach Stopped, so
    the housekeeper thread hangs and every future timeout enforcement dies
-   with it. The patch calls `BeginStop()` (never blocks), polls
+   with it. The patch requests the stop without waiting for it (patch 12
+   says on which thread), polls
    `InvocationStateInfo.State` for up to 3 s, disposes only once the
    pipeline actually left Running/Stopping, and otherwise ABANDONS the
    object to the GC finalizer with a loud error-log entry. An abandoned
@@ -230,7 +232,7 @@ while RUNNING — which Orbital-Command now does routinely (manifest
    .NET Core (no thread aborts) — but the housekeeper survives to enforce
    every other task's timeout. **`Stopping` is deliberately treated exactly
    like `Running`** in both the entry check and the poll: a pipeline enters
-   Stopping the instant a CONCURRENT Close calls `BeginStop` (the cancel
+   Stopping as soon as a CONCURRENT Close's stop reaches it (the cancel
    route racing the housekeeper's expiry close); treating it as "already
    stopped" would `Dispose()` a not-yet-stopped pipeline — the very hang
    this patch exists to prevent. A state probe on a mid-teardown pipeline
@@ -784,6 +786,126 @@ Not reported upstream yet; v2.14.2 still compiles per request.
 On the next upstream upgrade, check that `Get-PodeAuthWindowsADIISMethod` still
 gets its handle closer from `Add-Type -Name Win32CloseHandle`, and run
 `IisAuthCloseHandle.Tests.ps1` under pwsh and `powershell.exe`.
+
+### 12. `src/Private/Tasks.ps1` — `Close-PodeTaskInternal` stops a running task on a thread of its own
+
+Patch 6 asked a running task to stop with `$pipeline.BeginStop($null, $null)`.
+`BeginStop()` starts a thread for the stop (`LocalPipeline.ImplementStop`:
+`new Thread(StopThreadProc)`), and nothing catches an exception on that
+thread, so one ends the whole process.
+
+PowerShell 7.6 and 7.7 throw one there
+([PowerShell #28299](https://github.com/PowerShell/PowerShell/issues/28299),
+open). Since 7.6 every `PipelineProcessor` has a token source for
+`PSCmdlet.PipelineStopToken`. It disposes that source when its commands have
+ended, and `PipelineProcessor.Stop()` cancels it unguarded. A stop that
+reaches a processor in the instant its command ends cancels a disposed
+source: `ObjectDisposedException` at `CancellationTokenSource.Cancel` <
+`PipelineProcessor.Stop` < `PipelineStopper.Stop` <
+`LocalPipeline.StopHelper` < thread start. 7.5 has no such token source.
+
+The call runs for every task past its timeout (the housekeeper), for
+`Close-PodeTask` on a running task (Orbital-Command's cancel route), for a
+`Wait-PodeTask` whose own timeout passes while the task still runs (it closes
+the task) and in the shutdown drain of `Close-PodeRunspace`. In both apps the process is the
+server: it ends, IIS starts it again, and every run in flight is lost.
+
+Patch: the stop is the synchronous `Stop()`, run in a task with a thread of
+its own (`TaskCreationOptions.LongRunning`):
+
+```powershell
+$stop = [System.Delegate]::CreateDelegate([System.Action], $pipeline, 'Stop')
+$null = [System.Threading.Tasks.Task]::Factory.StartNew($stop, [System.Threading.Tasks.TaskCreationOptions]::LongRunning)
+```
+
+- The close returns from the request at once, as with `BeginStop()`. A task
+  keeps an exception to itself: an unobserved one ends no process, on .NET or
+  on .NET Framework 4.5 and later. `Stop()` also catches
+  `ObjectDisposedException` itself.
+- Everything after the request is patch 6 unchanged: the 3 s poll, dispose or
+  abandon, `Result`, the removal. The abandoned branch's log entry now says
+  "of the stop request" where it said "of BeginStop".
+- The delegate is built by reflection because Windows PowerShell cannot cast
+  the method (`[Action]$pipeline.Stop`: "Cannot convert the "void Stop()"
+  value of type PSMethod to type System.Action"). Windows PowerShell has no
+  stop token and is not affected; it takes the same path.
+
+What differs from `BeginStop()`:
+
+- The pipeline turns `Stopping` when the task's thread reaches it, not before
+  the call returns. The poll treats `Running` and `Stopping` alike. A pipeline
+  that ends by itself in between is `Completed` and is disposed as before.
+- `Stop()` waits for the pipeline to end, so a wedged pipeline holds the
+  task's thread until its blocking call returns: one thread, as
+  `BeginStop()`'s own thread did. A second close of a pipeline that is already
+  `Stopping` waits in a second thread, where `BeginStop()` returned without
+  one.
+- When the race hits, the engine's stop ends at the `Cancel()` that threw: the
+  processors after it are not told to stop. `PipelineStopper` has marked the
+  pipeline as stopping before, so the script ends at its next command. Within
+  the 3 s it is disposed as usual; later it is abandoned and logged like a
+  wedged one.
+
+Measured on the workstation (PowerShell 7.6.11, Windows), each run in a
+process of its own against the unpatched head and the patch:
+
+- A callback that throws, registered on the running command's stop token (the
+  fixture below). Unpatched: the process ends (exit code -532462766) with
+  `CancellationTokenSource.ExecuteCallbackHandlers` < `PipelineProcessor.Stop`
+  < `PipelineStopper.Stop` < `LocalPipeline.StopHelper` < thread start.
+  Patched: the process lives, the pipeline is `Stopped` and disposed, the
+  close took about 150 ms.
+- The token source of the running command disposed beforehand by reflection,
+  which is the state the race leaves (script: two `Start-Sleep`, 2 s and
+  60 s). Unpatched: the process ends with the `ObjectDisposedException` stack
+  above. Patched: the process lives; the pipeline was `Stopped` 1.6 s later,
+  when the first sleep ended, and the second never started.
+- With the token sources of both processors disposed, which the race does not
+  do, no command is told to stop: the patched close abandons the pipeline
+  after 3 s and the process lives.
+- A pipeline inside `Thread.Sleep(8000)`, closed twice: 3.1 s per close
+  before and after the patch, the pipeline `Stopped` when the call returned.
+  While it was wedged the process had one more thread unpatched and two
+  patched; all were gone afterwards. Windows PowerShell 5.1 with the patch:
+  the same times.
+
+The natural race was not reproduced: Orbital-Command saw none in about 22,600
+`BeginStop()` calls on Windows before it moved its own calls
+(`Zuescho/Orbital-Command#1633`); its Linux CI lost a worker to it about once
+a day.
+
+`tests/unit/TaskStop.Tests.ps1` runs `tests/unit/fixtures/TaskStop.ps1` in a
+throwaway process of the running edition, because the failure it pins ends
+the process. The fixture starts a pipeline with a result collection of its
+own, as `Invoke-PodeTaskInternal` does, and closes it through
+`Close-PodeTaskInternal`. It pins:
+
+- Both editions: a task inside `Start-Sleep -Seconds 60` is `Stopped` within
+  the 3 s and removed from the process table.
+- PowerShell 7.6 and later (skipped where `PipelineStopToken` does not
+  exist): with the throwing callback on the stop token the process lives and
+  the task is `Stopped` and removed.
+
+Mutants: the unpatched head fails the second (the fixture's process ends).
+`[Action]$pipeline.Stop` fails the first under Windows PowerShell (the
+pipeline is still `Running` and is abandoned) and passes on PowerShell 7.
+Measured with Pester 6.1.0: 2 passed on PowerShell 7.6.11; 1 passed and
+1 skipped on Windows PowerShell 5.1. PSScriptAnalyzer with the repository
+settings reports the same two empty `catch` blocks in `Tasks.ps1` as before.
+
+Not measured: Linux and macOS (CI runs the test there), a server under load,
+production.
+
+Upstream status: not applicable; upstream has no stop here. A PowerShell
+release with the fix makes `BeginStop()` safe again on hosts that run it;
+this form stays correct either way.
+
+On the next upstream upgrade, check that nothing under `src/` stops a pipeline
+or closes a runspace on a thread nobody guards: `BeginStop`, `StopAsync`,
+`Runspace.CloseAsync`. At this patch there is none. `Remove-PodeLogMethod`
+calls `Stop()` on its caller's thread. `Close-PodeRunspacePool` calls
+`RunspacePool.BeginClose`, whose pool thread catches what its close throws.
+Run `TaskStop.Tests.ps1` under pwsh and `powershell.exe`.
 
 ## Build and CI
 
